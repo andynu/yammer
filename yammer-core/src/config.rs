@@ -167,7 +167,9 @@ impl Default for GuiConfig {
         Self {
             window_x: None,
             window_y: None,
-            idle_unload_seconds: 7200, // 2 hours
+            // Never unload: a reload runs before the mic opens, so the
+            // start of the next dictation is lost.
+            idle_unload_seconds: 0,
         }
     }
 }
@@ -502,7 +504,7 @@ whisper = "base.en"
     #[test]
     fn test_idle_unload_seconds_default() {
         let config = Config::default();
-        assert_eq!(config.gui.idle_unload_seconds, 7200);
+        assert_eq!(config.gui.idle_unload_seconds, 0);
     }
 
     #[test]
