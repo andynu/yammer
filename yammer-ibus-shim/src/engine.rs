@@ -113,11 +113,13 @@ impl YammerEngine {
 
 impl IBusEngine for YammerEngine {
     async fn focus_in(&mut self, se: SignalEmitter<'_>, _server: &ObjectServer) -> fdo::Result<()> {
+        eprintln!("YAMMER-DEBUG: focus_in {}", se.path());
         self.focus.set_focused(se.path().to_owned().into());
         Ok(())
     }
 
     async fn focus_out(&mut self, se: SignalEmitter<'_>, _server: &ObjectServer) -> fdo::Result<()> {
+        eprintln!("YAMMER-DEBUG: focus_out {}", se.path());
         self.focus.clear_if(&se.path().to_owned().into());
         Ok(())
     }
