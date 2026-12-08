@@ -24,6 +24,7 @@ fn create() -> std::io::Result<VirtualDevice> {
     let mut keys = AttributeSet::<KeyCode>::new();
     keys.insert(KeyCode::KEY_LEFTSHIFT);
     keys.insert(KeyCode::KEY_INSERT);
+    keys.insert(KeyCode::KEY_ENTER);
     VirtualDevice::builder()?
         .name("yammer-virtual-keyboard")
         .with_keys(&keys)?
@@ -41,20 +42,34 @@ pub fn init() -> std::io::Result<()> {
     Ok(())
 }
 
-/// Press and release Shift+Insert on the virtual keyboard.
-pub fn shift_insert() -> std::io::Result<()> {
+/// Emit key events in order on the virtual keyboard, creating it first if
+/// needed.
+fn emit_keys(events: &[(KeyCode, i32)]) -> std::io::Result<()> {
     let mut guard = KEYBOARD.lock().unwrap_or_else(|e| e.into_inner());
     if guard.is_none() {
         *guard = Some(create()?);
-        debug!("Created uinput virtual keyboard on first paste");
+        debug!("Created uinput virtual keyboard on first use");
         std::thread::sleep(ATTACH_DELAY);
     }
     let device = guard.as_mut().expect("keyboard initialized above");
 
-    let key = |code: KeyCode, value| InputEvent::new(EventType::KEY.0, code.0, value);
-    device.emit(&[key(KeyCode::KEY_LEFTSHIFT, 1)])?;
-    device.emit(&[key(KeyCode::KEY_INSERT, 1)])?;
-    device.emit(&[key(KeyCode::KEY_INSERT, 0)])?;
-    device.emit(&[key(KeyCode::KEY_LEFTSHIFT, 0)])?;
+    for &(code, value) in events {
+        device.emit(&[InputEvent::new(EventType::KEY.0, code.0, value)])?;
+    }
     Ok(())
+}
+
+/// Press and release Shift+Insert on the virtual keyboard.
+pub fn shift_insert() -> std::io::Result<()> {
+    emit_keys(&[
+        (KeyCode::KEY_LEFTSHIFT, 1),
+        (KeyCode::KEY_INSERT, 1),
+        (KeyCode::KEY_INSERT, 0),
+        (KeyCode::KEY_LEFTSHIFT, 0),
+    ])
+}
+
+/// Press and release Enter on the virtual keyboard.
+pub fn enter() -> std::io::Result<()> {
+    emit_keys(&[(KeyCode::KEY_ENTER, 1), (KeyCode::KEY_ENTER, 0)])
 }

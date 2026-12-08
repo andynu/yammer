@@ -173,8 +173,17 @@ document.addEventListener('DOMContentLoaded', async () => {
   });
 
   // Escape key - discard dictation if active, otherwise minimize to tray
+  // Enter key - while dictating, stop, output the text and press Enter
   document.addEventListener('keydown', async (e) => {
-    if (e.key === 'Escape') {
+    if (e.key === 'Enter' && state.isRunning) {
+      e.preventDefault();
+      console.log('Enter pressed - submitting dictation');
+      try {
+        await invoke('submit_dictation');
+      } catch (err) {
+        console.error('Failed to submit dictation:', err);
+      }
+    } else if (e.key === 'Escape') {
       // If dictation is running, discard it
       if (state.isRunning) {
         console.log('Escape pressed - discarding recording');

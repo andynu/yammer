@@ -95,6 +95,8 @@ pub struct DictationPipeline {
     is_cancelled: Arc<AtomicBool>,
     /// If true, cancel completely without processing/outputting
     is_discarded: Arc<AtomicBool>,
+    /// If true, press Enter after outputting the text
+    is_submitted: Arc<AtomicBool>,
     transcriber: Option<KyutaiTranscriber>,
     corrector: Option<Arc<Corrector>>,
     event_tx: mpsc::Sender<PipelineEvent>,
@@ -133,6 +135,7 @@ impl DictationPipeline {
             config,
             is_cancelled: Arc::new(AtomicBool::new(false)),
             is_discarded: Arc::new(AtomicBool::new(false)),
+            is_submitted: Arc::new(AtomicBool::new(false)),
             transcriber: None,
             corrector: None,
             event_tx,
@@ -301,6 +304,11 @@ impl DictationPipeline {
         self.is_discarded.clone()
     }
 
+    /// Get a handle to the submit flag
+    pub fn get_submit_handle(&self) -> Arc<AtomicBool> {
+        self.is_submitted.clone()
+    }
+
     fn send_state(&self, state: PipelineState) {
         debug!("Pipeline state: {:?}", state);
         let _ = self.event_tx.try_send(PipelineEvent::StateChanged(state));
@@ -322,6 +330,7 @@ impl DictationPipeline {
     fn reset_cancel(&self) {
         self.is_cancelled.store(false, Ordering::SeqCst);
         self.is_discarded.store(false, Ordering::SeqCst);
+        self.is_submitted.store(false, Ordering::SeqCst);
     }
 
     fn is_cancelled(&self) -> bool {
@@ -330,6 +339,10 @@ impl DictationPipeline {
 
     fn is_discarded(&self) -> bool {
         self.is_discarded.load(Ordering::SeqCst)
+    }
+
+    fn is_submitted(&self) -> bool {
+        self.is_submitted.load(Ordering::SeqCst)
     }
 
     fn create_audio_capture(&self) -> Result<AudioCapture, String> {
@@ -795,9 +808,9 @@ impl DictationPipeline {
             return Ok(());
         }
 
-        // Append trailing space so consecutive dictations don't squish words
-        let text_with_space = format!("{} ", text);
-        info!("Outputting text: {:?}", text_with_space);
+        let submit = self.is_submitted();
+        let text_with_space = output_payload(text, submit);
+        info!("Outputting text: {:?} (submit={})", text_with_space, submit);
 
         if self.release_focus_for_output() {
             info!("Hid window to return focus to the dictation target");
@@ -807,6 +820,9 @@ impl DictationPipeline {
             match engine.commit_text(target, &text_with_space) {
                 Ok(()) => {
                     info!("Text output successful (ibus)");
+                    if submit {
+                        press_enter();
+                    }
                     self.send_state(PipelineState::Done);
                     return Ok(());
                 }
@@ -825,6 +841,9 @@ impl DictationPipeline {
         match output.output(&text_with_space) {
             Ok(()) => {
                 info!("Text output successful (xdotool/xclip fallback)");
+                if submit {
+                    press_enter();
+                }
             }
             Err(e) => {
                 let err = format!("Output failed: {}", e);
@@ -835,6 +854,26 @@ impl DictationPipeline {
 
         self.send_state(PipelineState::Done);
         Ok(())
+    }
+}
+
+/// Text as sent to the target. Plain output gets a trailing space so
+/// consecutive dictations don't squish words; a submitted message is sent as
+/// spoken, since the Enter after it ends the line.
+fn output_payload(text: &str, submit: bool) -> String {
+    if submit {
+        text.to_string()
+    } else {
+        format!("{} ", text)
+    }
+}
+
+/// Press Enter after a submitted dictation. The text is already out, so a
+/// failure is logged rather than turned into a dictation error.
+fn press_enter() {
+    match yammer_output::press_enter() {
+        Ok(()) => info!("Pressed Enter to submit"),
+        Err(e) => warn!("Failed to press Enter after output: {}", e),
     }
 }
 
@@ -932,6 +971,31 @@ mod tests {
 
         pipeline.reset_cancel();
         assert!(!pipeline.is_discarded());
+    }
+
+    #[test]
+    fn test_submit_handle() {
+        let (tx, _rx) = mpsc::channel(10);
+        let pipeline = DictationPipeline::new(PipelineConfig::default(), tx);
+
+        let submit_handle = pipeline.get_submit_handle();
+        assert!(!pipeline.is_submitted());
+
+        submit_handle.store(true, Ordering::SeqCst);
+        assert!(pipeline.is_submitted());
+
+        pipeline.reset_cancel();
+        assert!(!pipeline.is_submitted());
+    }
+
+    #[test]
+    fn test_output_payload_appends_space_for_plain_output() {
+        assert_eq!(output_payload("hello there", false), "hello there ");
+    }
+
+    #[test]
+    fn test_output_payload_omits_space_when_submitting() {
+        assert_eq!(output_payload("hello there", true), "hello there");
     }
 
     #[test]

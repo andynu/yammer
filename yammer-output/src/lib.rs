@@ -418,6 +418,40 @@ pub fn sanitize_for_terminal(text: &str) -> String {
         .collect()
 }
 
+/// Press Enter in whatever window has focus (used to submit a dictation).
+#[cfg(target_os = "linux")]
+pub fn press_enter() -> OutputResult<()> {
+    match virtual_keyboard::enter() {
+        Ok(()) => {
+            debug!("Enter sent via uinput");
+            return Ok(());
+        }
+        Err(e) => warn!("uinput Enter failed, falling back to xdotool: {}", e),
+    }
+
+    let status = std::process::Command::new("xdotool")
+        .args(["key", "--clearmodifiers", "Return"])
+        .status()?;
+    if status.success() {
+        Ok(())
+    } else {
+        Err(OutputError::NonZeroExit(status.code().unwrap_or(-1)))
+    }
+}
+
+/// Press Enter in whatever window has focus (used to submit a dictation).
+#[cfg(target_os = "windows")]
+pub fn press_enter() -> OutputResult<()> {
+    use enigo::{Direction, Enigo, Key, Keyboard, Settings};
+
+    let mut enigo = Enigo::new(&Settings::default()).map_err(|e| {
+        OutputError::InputSimulationFailed(format!("Failed to create Enigo instance: {}", e))
+    })?;
+    enigo.key(Key::Return, Direction::Click).map_err(|e| {
+        OutputError::InputSimulationFailed(format!("Failed to press Enter: {}", e))
+    })
+}
+
 /// Convenience function to type text using default settings
 pub fn type_text(text: &str) -> OutputResult<()> {
     TextOutput::new().output(text)

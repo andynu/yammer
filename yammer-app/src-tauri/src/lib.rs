@@ -166,6 +166,8 @@ pub struct AppState {
     cancel_handle: Arc<Mutex<Option<Arc<AtomicBool>>>>,
     /// Discard handle for the current dictation session (cancels completely without output)
     discard_handle: Arc<Mutex<Option<Arc<AtomicBool>>>>,
+    /// Submit handle for the current dictation session (press Enter after output)
+    submit_handle: Arc<Mutex<Option<Arc<AtomicBool>>>>,
     event_tx: mpsc::Sender<PipelineEvent>,
     /// Last successful transcription result for "Copy Last" feature
     last_transcription: Arc<Mutex<Option<String>>>,
@@ -460,13 +462,15 @@ async fn start_dictation_inner(
                     p.set_silence_timeout_override(0);
                 }
 
-                // Get cancel/discard handles while we have pipeline lock
+                // Get cancel/discard/submit handles while we have pipeline lock
                 let cancel_handle = p.get_cancel_handle();
                 let discard_handle = p.get_discard_handle();
+                let submit_handle = p.get_submit_handle();
 
                 // Update handle state (brief nested locks)
                 *state.cancel_handle.lock().await = Some(cancel_handle);
                 *state.discard_handle.lock().await = Some(discard_handle);
+                *state.submit_handle.lock().await = Some(submit_handle);
 
                 // Mark as running only after successful setup
                 *is_running = true;
@@ -487,6 +491,7 @@ async fn start_dictation_inner(
     let is_running_state = state.is_running.clone();
     let cancel_handle_state = state.cancel_handle.clone();
     let discard_handle_state = state.discard_handle.clone();
+    let submit_handle_state = state.submit_handle.clone();
     let last_transcription_state = state.last_transcription.clone();
     let idle_timer_handle = state.idle_timer_handle.clone();
     let idle_seconds = state.idle_unload_seconds;
@@ -511,6 +516,7 @@ async fn start_dictation_inner(
             *is_running_state.lock().await = false;
             *cancel_handle_state.lock().await = None;
             *discard_handle_state.lock().await = None;
+            *submit_handle_state.lock().await = None;
         });
 
         match result {
@@ -580,6 +586,30 @@ async fn discard_dictation(state: State<'_, AppState>) -> Result<(), String> {
         handle.store(true, Ordering::SeqCst);
     }
 
+    Ok(())
+}
+
+/// Mark the current dictation for submit (Enter after output) and stop
+/// listening. After stop, while transcribing, it still upgrades the pending
+/// output to a submit.
+async fn signal_submit(state: &AppState) {
+    match *state.submit_handle.lock().await {
+        Some(ref handle) => {
+            info!("Signaling pipeline to submit after output");
+            handle.store(true, Ordering::SeqCst);
+        }
+        None => warn!("No active dictation session to submit"),
+    }
+    if let Some(ref handle) = *state.cancel_handle.lock().await {
+        handle.store(true, Ordering::SeqCst);
+    }
+}
+
+/// Stop dictation, output the text, then press Enter
+#[tauri::command]
+async fn submit_dictation(state: State<'_, AppState>) -> Result<(), String> {
+    info!("Submit dictation command received");
+    signal_submit(&state).await;
     Ok(())
 }
 
@@ -780,6 +810,7 @@ pub fn run() {
         is_running: Arc::new(Mutex::new(false)),
         cancel_handle: Arc::new(Mutex::new(None)),
         discard_handle: Arc::new(Mutex::new(None)),
+        submit_handle: Arc::new(Mutex::new(None)),
         event_tx,
         last_transcription: last_transcription.clone(),
         pipeline_config: Arc::new(Mutex::new(None)),
@@ -1108,6 +1139,7 @@ pub fn run() {
             start_dictation,
             stop_dictation,
             discard_dictation,
+            submit_dictation,
             toggle_dictation,
             get_pipeline_state,
             check_models,
@@ -1155,6 +1187,7 @@ mod tests {
             is_running: Arc::new(Mutex::new(false)),
             cancel_handle: Arc::new(Mutex::new(None)),
             discard_handle: Arc::new(Mutex::new(None)),
+            submit_handle: Arc::new(Mutex::new(None)),
             event_tx,
             last_transcription: Arc::new(Mutex::new(None)),
             pipeline_config: Arc::new(Mutex::new(None)),
@@ -1192,6 +1225,7 @@ mod tests {
             is_running: Arc::new(Mutex::new(false)),
             cancel_handle: Arc::new(Mutex::new(None)),
             discard_handle: Arc::new(Mutex::new(None)),
+            submit_handle: Arc::new(Mutex::new(None)),
             event_tx,
             last_transcription: Arc::new(Mutex::new(None)),
             pipeline_config: Arc::new(Mutex::new(None)),
@@ -1223,6 +1257,43 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn test_signal_submit_sets_submit_and_stops() {
+        let (event_tx, _event_rx) = mpsc::channel::<PipelineEvent>(100);
+        let app_state = AppState {
+            pipeline: Arc::new(Mutex::new(None)),
+            is_running: Arc::new(Mutex::new(false)),
+            cancel_handle: Arc::new(Mutex::new(None)),
+            discard_handle: Arc::new(Mutex::new(None)),
+            submit_handle: Arc::new(Mutex::new(None)),
+            event_tx,
+            last_transcription: Arc::new(Mutex::new(None)),
+            pipeline_config: Arc::new(Mutex::new(None)),
+            idle_timer_handle: Arc::new(Mutex::new(None)),
+            idle_unload_seconds: 7200,
+            paste_target: Arc::new(std::sync::Mutex::new(None)),
+            ibus_engine: Arc::new(OnceLock::new()),
+            ibus_target: Arc::new(std::sync::Mutex::new(None)),
+            dictation_requested_at: Arc::new(std::sync::Mutex::new(None)),
+        };
+
+        // No session yet: nothing to signal, must not panic
+        signal_submit(&app_state).await;
+
+        let cancel = Arc::new(AtomicBool::new(false));
+        let discard = Arc::new(AtomicBool::new(false));
+        let submit = Arc::new(AtomicBool::new(false));
+        *app_state.cancel_handle.lock().await = Some(cancel.clone());
+        *app_state.discard_handle.lock().await = Some(discard.clone());
+        *app_state.submit_handle.lock().await = Some(submit.clone());
+
+        signal_submit(&app_state).await;
+
+        assert!(submit.load(Ordering::SeqCst));
+        assert!(cancel.load(Ordering::SeqCst));
+        assert!(!discard.load(Ordering::SeqCst));
+    }
+
+    #[tokio::test]
     async fn test_is_running_state_transitions() {
         let (event_tx, _event_rx) = mpsc::channel::<PipelineEvent>(100);
         let app_state = AppState {
@@ -1230,6 +1301,7 @@ mod tests {
             is_running: Arc::new(Mutex::new(false)),
             cancel_handle: Arc::new(Mutex::new(None)),
             discard_handle: Arc::new(Mutex::new(None)),
+            submit_handle: Arc::new(Mutex::new(None)),
             event_tx,
             last_transcription: Arc::new(Mutex::new(None)),
             pipeline_config: Arc::new(Mutex::new(None)),
@@ -1264,6 +1336,7 @@ mod tests {
             is_running: Arc::new(Mutex::new(false)),
             cancel_handle: Arc::new(Mutex::new(None)),
             discard_handle: Arc::new(Mutex::new(None)),
+            submit_handle: Arc::new(Mutex::new(None)),
             event_tx,
             last_transcription: Arc::new(Mutex::new(None)),
             pipeline_config: Arc::new(Mutex::new(None)),
