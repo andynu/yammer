@@ -1,6 +1,7 @@
 # ADR-002: Parakeet, Nemotron and Cohere Nano Against Kyutai
 
-**Status:** In progress. LibriSpeech and fixture runs done 2026-12-10; Andy's voice set pending.
+**Status:** Benchmark complete 2026-12-11. Recommended: keep Kyutai for the live preview and
+use Cohere Nano int8 for the final text. Not yet built.
 **Bead:** yam-019
 
 ## Question
@@ -63,6 +64,33 @@ Offline wait grows with clip length, about 45 ms per second of audio at 4 thread
 Cohere int8): 0.16 s under 5 s, 0.30 s at 5 to 10 s, 0.52 s at 10 to 20 s, 0.89 s at 20 to 40 s.
 Kyutai and Nemotron stay flat regardless of length.
 
+### Andy's voice
+
+19 clips, 281 words, read from a prompt sheet of dictation-style lines (commands to Claude
+Code, Rails and project vocabulary, names, numbers, one line full of fillers), recorded
+2026-12-11 through the default PipeWire source, the Logitech USB mic Yammer uses. One
+continuous recording was split at pauses. One fumbled line was dropped. Where all three
+offline models agreed on a small departure from the prompt (an added "the", a dropped
+"an"), the reference was changed to match. Proper nouns were left as written.
+
+| Run | Voice WER | Wait p50 / p95 (s) | CPU s per audio s | Peak RSS | GPU |
+|-----|-----------|--------------------|-------------------|----------|-----|
+| Kyutai (GPU) | 9.42% | 0.113 / 0.114 | 0.14 | 2.2 GB | 2666 MiB |
+| Cohere Nano int8, 4 threads | 4.35% | 0.26 / 0.36 | 0.13 | 1.0 GB | 0 |
+| Cohere Nano int8 `clean`, 4 threads | 4.35% | 0.25 / 0.34 | 0.13 | 1.0 GB | 0 |
+| Parakeet TDT v3, 4 threads | 5.43% | 0.27 / 0.37 | 0.18 | 2.8 GB | 0 |
+| Unified en, offline, 4 threads | 5.80% | 0.30 / 0.41 | 0.19 | 2.8 GB | 0 |
+| Unified en, streaming, 4 threads | 5.07% | 0.49 / 0.52 | 1.18 | 2.8 GB | 0 |
+| Nemotron 3.5 streaming, 4 threads | 7.25% | 0.34 / 0.35 | 0.97 | 2.6 GB | 0 |
+
+At 281 words one error is 0.36 points, so Kyutai's gap (about 26 errors against Cohere's
+12) is real, and the gaps among Cohere, TDT and unified are not. Every model missed the
+same proper nouns: Gitea ("Katia and"), Sidekiq, Solid Queue, Kyutai, corradin. Kyutai's
+extra errors were ordinary words: "catholate" for calculate, "strike report" for Stripe,
+"bad threshold" for VAD, "Arab message" for error message, "rose" for rows, "safe changes".
+Kyutai also turned mid-sentence pauses into sentence breaks ("adds re-ID column. To the wind
+table."), which Cohere did not.
+
 ## Findings
 
 - Kyutai is the least accurate model tested on harder speech: 12.29% on test-other against
@@ -90,13 +118,17 @@ Kyutai and Nemotron stay flat regardless of length.
   `burn-cuda` backend), the size ONNX Runtime adds to the deb, and int8 builds of the NVIDIA
   models.
 
-## Provisional decision, pending the voice set
+## Recommendation
 
 Against the rubric recorded on yam-019:
 
-- **Kyutai live, Cohere Nano int8 for the final text** clears the 15% relative WER bar by a
-  wide margin and adds 0.49 s at p95 on LibriSpeech-length clips (gate: 0.5 s), with no GPU.
-  Leading candidate.
+- **Kyutai live, Cohere Nano int8 for the final text.** It cuts voice-set WER by 54%
+  relative (gate: 15%). It adds 0.24 s at p95 on dictation-length clips (gate: 0.5 s); on
+  LibriSpeech's longer clips the p95 increase is 0.49 s. Cohere itself takes 1.0 GB RAM, no
+  GPU and 0.13 CPU seconds per audio second. Recommended. Whether its punctuated, cased
+  output makes the TinyLlama correction stage unnecessary is not yet measured.
+- **Cohere alone, with no live preview,** would also free Kyutai's 2.6 GB of GPU memory and
+  remove the patched CUDA build, at the cost of the live transcript.
 - **Replace Kyutai with a streaming model:** neither streaming candidate passes cleanly.
   Unified streaming misses the 50% chunk-budget gate by 3 points and costs about 1.2 cores
   while you speak. Nemotron 3.5 passes the chunk gate but its wait after stop (0.34 s) is
