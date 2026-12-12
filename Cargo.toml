@@ -39,11 +39,10 @@ ringbuf = "0.4"
 rubato = "0.16"
 ctrlc = "3"
 
-# Kyutai STT (candle-based, no duplicate CUDA symbol issues with llama_cpp)
-moshi = { version = "0.6.4" }
-candle-core = { version = "0.9.1" }
-candle-nn = { version = "0.9.1" }
 hf-hub = { version = "0.4.3", features = ["tokio"] }
-sentencepiece = { version = "0.11.3" }
 llama_cpp = { version = "0.3" }
+
+# Cohere Transcribe through ONNX Runtime (ort statically linked; the CUDA provider is a
+# separate .so loaded from beside the executable).
+parakeet-rs = { version = "0.5.0", features = ["cohere", "cuda", "preload-dylibs"] }
 strsim = "0.11"

@@ -50,9 +50,9 @@ impl HotkeyConfig {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct ModelsConfig {
-    /// Directory where models are stored (legacy, unused by Kyutai STT)
+    /// Directory where models are stored (LLM only; the STT model lives in the HF cache)
     pub model_dir: PathBuf,
-    /// HuggingFace repo ID for the STT model.
+    /// STT model: a local directory or `owner/repo[/subdir]` on Hugging Face.
     /// Old configs may use the field name "whisper" — the alias keeps them working.
     #[serde(alias = "whisper")]
     pub stt: String,
@@ -69,7 +69,7 @@ impl Default for ModelsConfig {
 
         Self {
             model_dir,
-            stt: "kyutai/stt-1b-en_fr-candle".to_string(),
+            stt: "altunenes/parakeet-rs/cohere-transcribe-2.0-nano".to_string(),
             llm: "tinyllama-1.1b".to_string(),
         }
     }
@@ -274,16 +274,16 @@ impl Config {
         Ok(())
     }
 
-    /// Default Kyutai STT HuggingFace repo ID.
-    const DEFAULT_STT_REPO: &'static str = "kyutai/stt-1b-en_fr-candle";
+    /// Default STT model, as `owner/repo/subdir` on Hugging Face (same as `yammer_stt::DEFAULT_MODEL`).
+    const DEFAULT_STT_REPO: &'static str = "altunenes/parakeet-rs/cohere-transcribe-2.0-nano";
 
-    /// Get the HuggingFace repo ID for the STT model.
-    /// Old Whisper model names (e.g. "base.en") are migrated to the Kyutai default.
+    /// Get the STT model: a local directory or `owner/repo[/subdir]` on Hugging Face.
+    /// Old Whisper names (e.g. "base.en") and Kyutai repos migrate to the default.
     pub fn stt_model_repo(&self) -> String {
         let val = &self.models.stt;
         // Old Whisper configs stored short names like "base.en", "tiny.en", etc.
-        // These aren't valid HF repo IDs — fall back to the Kyutai default.
-        if !val.contains('/') {
+        // These aren't valid HF repo IDs — fall back to the default.
+        if !val.contains('/') || val.starts_with("kyutai/") {
             return Self::DEFAULT_STT_REPO.to_string();
         }
         val.clone()
@@ -372,7 +372,7 @@ mod tests {
         let config = Config::default();
         assert_eq!(config.hotkey.hold_keys, vec!["Control", "Super"]);
         assert_eq!(config.hotkey.display_name(), "Ctrl+Super");
-        assert_eq!(config.models.stt, "kyutai/stt-1b-en_fr-candle");
+        assert_eq!(config.models.stt, "altunenes/parakeet-rs/cohere-transcribe-2.0-nano");
         assert_eq!(config.audio.vad_threshold, 0.01);
         assert_eq!(config.output.method, "type");
     }
@@ -380,7 +380,21 @@ mod tests {
     #[test]
     fn test_stt_model_repo() {
         let config = Config::default();
-        assert_eq!(config.stt_model_repo(), "kyutai/stt-1b-en_fr-candle");
+        assert_eq!(config.stt_model_repo(), "altunenes/parakeet-rs/cohere-transcribe-2.0-nano");
+    }
+
+    #[test]
+    fn test_stt_model_repo_migrates_kyutai_to_cohere() {
+        let mut config = Config::default();
+        config.models.stt = "kyutai/stt-1b-en_fr-candle".to_string();
+        assert_eq!(config.stt_model_repo(), "altunenes/parakeet-rs/cohere-transcribe-2.0-nano");
+    }
+
+    #[test]
+    fn test_stt_model_repo_keeps_a_local_directory() {
+        let mut config = Config::default();
+        config.models.stt = "/scratch/models/cohere".to_string();
+        assert_eq!(config.stt_model_repo(), "/scratch/models/cohere");
     }
 
     #[test]
@@ -410,15 +424,15 @@ whisper = "base.en"
         let config: Config = toml::from_str(toml_str).unwrap();
         // The raw field stores the old value...
         assert_eq!(config.models.stt, "base.en");
-        // ...but stt_model_repo() migrates it to the Kyutai default
-        assert_eq!(config.stt_model_repo(), "kyutai/stt-1b-en_fr-candle");
+        // ...but stt_model_repo() migrates it to the default
+        assert_eq!(config.stt_model_repo(), "altunenes/parakeet-rs/cohere-transcribe-2.0-nano");
     }
 
     #[test]
     fn test_stt_model_repo_preserves_valid_hf_repo() {
         let mut config = Config::default();
-        config.models.stt = "kyutai/stt-2b-en-candle".to_string();
-        assert_eq!(config.stt_model_repo(), "kyutai/stt-2b-en-candle");
+        config.models.stt = "altunenes/parakeet-rs/cohere-transcribe-2.0".to_string();
+        assert_eq!(config.stt_model_repo(), "altunenes/parakeet-rs/cohere-transcribe-2.0");
     }
 
     #[test]

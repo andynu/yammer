@@ -54,7 +54,9 @@
       "deb": {
         "files": {
           "/usr/share/ibus/component/yammer.xml": "ibus/yammer.xml",
-          "/usr/bin/libyammer_ibus_shim.so": "../../target/release/libyammer_ibus_shim.so"
+          "/usr/bin/libyammer_ibus_shim.so": "../../target/release/libyammer_ibus_shim.so",
+          "/usr/bin/libonnxruntime_providers_shared.so": "../../target/release/libonnxruntime_providers_shared.so",
+          "/usr/bin/libonnxruntime_providers_cuda.so": "../../target/release/libonnxruntime_providers_cuda.so"
         }
       }
     }

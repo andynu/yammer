@@ -6,10 +6,10 @@ use std::time::Instant;
 use tokio::sync::mpsc;
 use tracing::{debug, error, info, warn};
 
-use yammer_audio::{AudioCapture, AudioResampler, SilentInputDetector, VadProcessor, Vad, KYUTAI_SAMPLE_RATE};
+use yammer_audio::{AudioCapture, AudioResampler, SilentInputDetector, VadProcessor, Vad};
 use yammer_ibus::{IbusEngine, IbusTarget};
 use yammer_output::{TextOutput, OutputMethod};
-use yammer_stt::{KyutaiTranscriber, KYUTAI_CHUNK_SAMPLES};
+use yammer_stt::{CohereTranscriber, LivePreview, SAMPLE_RATE as STT_SAMPLE_RATE};
 use yammer_llm::Corrector;
 
 use crate::timing::StageTimings;
@@ -58,7 +58,7 @@ pub enum PipelineEvent {
 /// Configuration for the pipeline
 #[derive(Debug, Clone)]
 pub struct PipelineConfig {
-    /// HuggingFace repo ID for the STT model (e.g. "kyutai/stt-1b-en_fr-candle")
+    /// STT model: a local directory, or `owner/repo[/subdir]` on Hugging Face
     pub stt_model_repo: String,
     pub llm_model_path: Option<std::path::PathBuf>,
     pub use_llm_correction: bool,
@@ -76,7 +76,7 @@ pub struct PipelineConfig {
 impl Default for PipelineConfig {
     fn default() -> Self {
         Self {
-            stt_model_repo: "kyutai/stt-1b-en_fr-candle".to_string(),
+            stt_model_repo: yammer_stt::DEFAULT_MODEL.to_string(),
             llm_model_path: None,
             use_llm_correction: false,
             output_method: OutputMethod::Type,
@@ -97,7 +97,7 @@ pub struct DictationPipeline {
     is_discarded: Arc<AtomicBool>,
     /// If true, press Enter after outputting the text
     is_submitted: Arc<AtomicBool>,
-    transcriber: Option<KyutaiTranscriber>,
+    transcriber: Option<CohereTranscriber>,
     corrector: Option<Arc<Corrector>>,
     event_tx: mpsc::Sender<PipelineEvent>,
     /// Pre-initialized audio capture to reduce keypress-to-listening latency
@@ -207,12 +207,16 @@ impl DictationPipeline {
             yammer_output::prepare_paste();
         }
 
-        // Load Kyutai STT model (auto-selects CUDA if available)
+        // Load the STT model (CUDA when its libraries load, CPU otherwise)
         let t0 = Instant::now();
-        match KyutaiTranscriber::new(&self.config.stt_model_repo) {
+        match CohereTranscriber::new(&self.config.stt_model_repo) {
             Ok(transcriber) => {
+                info!(
+                    "STT model loaded on {:?} in {:.2}s",
+                    transcriber.device(),
+                    t0.elapsed().as_secs_f64()
+                );
                 self.transcriber = Some(transcriber);
-                info!("STT model loaded in {:.2}s", t0.elapsed().as_secs_f64());
             }
             Err(e) => {
                 let err = format!("Failed to load STT model: {}", e);
@@ -411,7 +415,7 @@ impl DictationPipeline {
             return Err(err);
         }
 
-        // 1. Listen + transcribe concurrently (Kyutai streams words as user speaks)
+        // 1. Listen + transcribe concurrently (live preview while the user speaks)
         let text = match self.listen_and_transcribe_blocking(timing) {
             Ok(t) => t,
             Err(e) => {
@@ -473,9 +477,9 @@ impl DictationPipeline {
 
     /// Listen and transcribe concurrently.
     ///
-    /// Audio is captured in chunks, resampled to 24 kHz, fed to Kyutai in
-    /// 1920-sample (80 ms) steps, and words are emitted to the UI as they
-    /// are recognised — while the user is still speaking.
+    /// Audio is captured in chunks and resampled to 16 kHz. Every 500 ms of new
+    /// audio the phrase in progress is re-decoded and the preview sent to the UI.
+    /// At stop the whole recording is decoded once for the final text.
     fn listen_and_transcribe_blocking(
         &mut self,
         timing: &mut StageTimings,
@@ -529,9 +533,9 @@ impl DictationPipeline {
 
         // Persistent resampler: reuse across chunks to maintain filter continuity
         // and avoid zero-padding artifacts at every chunk boundary.
-        let needs_resample = input_sample_rate != KYUTAI_SAMPLE_RATE;
+        let needs_resample = input_sample_rate != STT_SAMPLE_RATE;
         let mut resampler = if needs_resample {
-            Some(AudioResampler::new(input_sample_rate, KYUTAI_SAMPLE_RATE)
+            Some(AudioResampler::new(input_sample_rate, STT_SAMPLE_RATE)
                 .map_err(|e| format!("Failed to create resampler: {}", e))?)
         } else {
             None
@@ -540,18 +544,12 @@ impl DictationPipeline {
         // so we only feed complete resampler frames (no zero-padding mid-stream)
         let mut raw_carry: Vec<f32> = Vec::new();
 
-        // Carry buffer: accumulates resampled 24 kHz samples between chunks
-        let mut carry_buf: Vec<f32> = Vec::with_capacity(KYUTAI_CHUNK_SAMPLES * 4);
+        // Resampled 16 kHz output of each chunk, moved into the preview
+        let mut carry_buf: Vec<f32> = Vec::new();
 
-        // Reset transcriber state to prevent leakage from prior session
-        if let Some(ref mut t) = self.transcriber {
-            if let Err(e) = t.reset() {
-                warn!("Failed to reset transcriber state: {}", e);
-            }
-        }
-
-        // Accumulated token IDs from STT (decoded as a batch for correct spacing)
-        let mut accumulated_tokens: Vec<u32> = Vec::new();
+        // Holds the whole recording; a fresh one per session, so nothing carries over
+        let mut preview = LivePreview::default();
+        let mut preview_text = String::new();
 
         // Stamped when a chunk is processed, not captured, so a backlog behind
         // a slow STT step shifts it later.
@@ -568,8 +566,8 @@ impl DictationPipeline {
             if self.is_cancelled() {
                 stopped_at = Some(Instant::now());
                 info!(
-                    "Listening stopped by user, draining remaining audio ({} tokens so far)",
-                    accumulated_tokens.len()
+                    "Listening stopped by user, draining remaining audio ({:.1}s recorded)",
+                    preview.audio().len() as f64 / STT_SAMPLE_RATE as f64
                 );
                 // Flush partial chunk from capture buffer before draining
                 capture_handle.flush();
@@ -577,30 +575,11 @@ impl DictationPipeline {
                 while let Ok(chunk) = rx.try_recv() {
                     Self::resample_chunk(&chunk, &mut resampler, &mut raw_carry, &mut carry_buf)
                         .map_err(|e| format!("Resampling failed: {}", e))?;
-                    while carry_buf.len() >= KYUTAI_CHUNK_SAMPLES {
-                        let slice: Vec<f32> = carry_buf.drain(..KYUTAI_CHUNK_SAMPLES).collect();
-                        if let Some(ref mut t) = self.transcriber {
-                            if let Ok(tokens) = t.step(&slice) {
-                                accumulated_tokens.extend(tokens);
-                            }
-                        }
-                    }
+                    preview.push(&carry_buf);
+                    carry_buf.clear();
                 }
-                // Flush remaining raw carry through resampler, then flush carry_buf
                 Self::flush_resampler(&mut resampler, &mut raw_carry, &mut carry_buf);
-                if let Some(ref mut t) = self.transcriber {
-                    Self::flush_carry_buf(t, &mut carry_buf, &mut accumulated_tokens);
-
-                    // Feed ~1 second of silence to push the model to emit any
-                    // pending word that hasn't been followed by a boundary token.
-                    let silence = vec![0.0f32; KYUTAI_CHUNK_SAMPLES];
-                    let num_silence_chunks = 13; // ~1.04s at 80ms per chunk
-                    for _ in 0..num_silence_chunks {
-                        if let Ok(tokens) = t.step(&silence) {
-                            accumulated_tokens.extend(tokens);
-                        }
-                    }
-                }
+                preview.push(&carry_buf);
                 break;
             }
 
@@ -619,11 +598,11 @@ impl DictationPipeline {
                 last_speech_at = Some(Instant::now());
             }
 
-            // Silence timeout: discard if no tokens transcribed within the timeout.
+            // Silence timeout: discard if no words transcribed within the timeout.
             // Uses STT output (not VAD) so it won't misfire when the mic is active
-            // but VAD thresholds don't trigger. Once any token is transcribed, the
+            // but VAD thresholds don't trigger. Once any word is transcribed, the
             // timeout is permanently disabled for this session.
-            if accumulated_tokens.is_empty() {
+            if preview_text.is_empty() {
                 if let Some(timeout) = silence_timeout {
                     if recording_start.elapsed() >= timeout {
                         info!("Silence timeout with no tokens transcribed, discarding");
@@ -632,23 +611,22 @@ impl DictationPipeline {
                 }
             }
 
-            // Resample to 24 kHz using persistent resampler (no zero-padding mid-stream)
+            // Resample to 16 kHz using persistent resampler (no zero-padding mid-stream)
             Self::resample_chunk(&chunk, &mut resampler, &mut raw_carry, &mut carry_buf)
                 .map_err(|e| format!("Resampling failed: {}", e))?;
+            preview.push(&carry_buf);
+            carry_buf.clear();
 
-            // Drain carry buffer in 1920-sample steps
-            while carry_buf.len() >= KYUTAI_CHUNK_SAMPLES {
-                let slice: Vec<f32> = carry_buf.drain(..KYUTAI_CHUNK_SAMPLES).collect();
-
+            // Audio arriving during the decode queues in the capture channel.
+            if preview.due() {
                 let t = self.transcriber.as_mut().unwrap();
-                let new_tokens = t.step(&slice)
-                    .map_err(|e| format!("STT step failed: {}", e))?;
-
-                if !new_tokens.is_empty() {
-                    accumulated_tokens.extend(&new_tokens);
-                    let partial_text = t.decode_tokens(&accumulated_tokens);
-                    debug!("Partial transcript: {:?}", partial_text);
-                    self.send_transcript(partial_text, true);
+                let text = preview
+                    .update(|seg| t.transcribe(seg))
+                    .map_err(|e| format!("STT failed: {:#}", e))?;
+                if text != preview_text {
+                    debug!("Partial transcript: {:?}", text);
+                    preview_text = text;
+                    self.send_transcript(preview_text.clone(), true);
                 }
             }
 
@@ -660,16 +638,16 @@ impl DictationPipeline {
                     warn!("Recording timeout ({}s max)", max_seconds);
                     stopped_at = Some(Instant::now());
                     Self::flush_resampler(&mut resampler, &mut raw_carry, &mut carry_buf);
-                    if let Some(ref mut t) = self.transcriber {
-                        Self::flush_carry_buf(t, &mut carry_buf, &mut accumulated_tokens);
-                    }
+                    preview.push(&carry_buf);
                     break;
                 }
             }
         }
 
-        let final_text = self.transcriber.as_ref().unwrap()
-            .decode_tokens(&accumulated_tokens);
+        // One decode of the whole recording: more accurate than the preview's phrases.
+        let final_text = self.transcriber.as_mut().unwrap()
+            .transcribe(preview.audio())
+            .map_err(|e| format!("STT failed: {:#}", e))?;
 
         let transcript_at = Instant::now();
         let stopped_at = stopped_at.unwrap_or(transcript_at);
@@ -718,7 +696,7 @@ impl DictationPipeline {
                 Ok(())
             }
             None => {
-                // No resampling needed — input is already at 24 kHz
+                // No resampling needed — input is already at 16 kHz
                 carry_buf.extend_from_slice(chunk);
                 Ok(())
             }
@@ -742,24 +720,6 @@ impl DictationPipeline {
                 raw_carry.clear();
             }
         }
-    }
-
-    /// Pad the carry buffer with zeros and run one final step to flush any
-    /// partial word the model is accumulating.
-    fn flush_carry_buf(
-        transcriber: &mut KyutaiTranscriber,
-        carry_buf: &mut Vec<f32>,
-        accumulated_tokens: &mut Vec<u32>,
-    ) {
-        if carry_buf.is_empty() {
-            return;
-        }
-        // Pad to a full chunk
-        carry_buf.resize(KYUTAI_CHUNK_SAMPLES, 0.0);
-        if let Ok(tokens) = transcriber.step(carry_buf) {
-            accumulated_tokens.extend(tokens);
-        }
-        carry_buf.clear();
     }
 
     /// Correct text using LLM (blocking)
@@ -901,7 +861,7 @@ mod tests {
     #[test]
     fn test_pipeline_config_default() {
         let config = PipelineConfig::default();
-        assert_eq!(config.stt_model_repo, "kyutai/stt-1b-en_fr-candle");
+        assert_eq!(config.stt_model_repo, yammer_stt::DEFAULT_MODEL);
         assert!(config.llm_model_path.is_none());
         assert!(!config.use_llm_correction);
         assert_eq!(config.output_method, OutputMethod::Type);

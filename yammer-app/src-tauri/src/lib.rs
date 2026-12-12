@@ -1373,7 +1373,7 @@ mod tests {
         // Simulate the expected JSON structure
         let expected_structure = json!({
             "stt": {
-                "repo": "kyutai/stt-1b-en_fr-candle"
+                "repo": "altunenes/parakeet-rs/cohere-transcribe-2.0-nano"
             },
             "llm": {
                 "exists": false,

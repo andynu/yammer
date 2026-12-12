@@ -1,22 +1,29 @@
 //! End-to-end transcription regression check over the committed WAV fixtures.
 //!
-//! Needs the Kyutai model weights (downloaded from HuggingFace on first run)
-//! and ideally a GPU, so it is `#[ignore]`d and CI never runs it. Run it by
-//! hand before a release and before bumping candle, moshi, rubato, hound or
-//! CUDA:
+//! Needs the Cohere Transcribe model (downloaded from HuggingFace on first run),
+//! so it is `#[ignore]`d and CI never runs it. Run it by hand before a release
+//! and before bumping parakeet-rs, ort, rubato or hound:
 //!
-//!     cargo test -p yammer-stt --features cuda --release --test wav_regression -- --ignored --nocapture
+//!     cargo test -p yammer-stt --release --test wav_regression -- --ignored --nocapture
 //!
-//! `YAMMER_STT_REPO` overrides the model repo.
+//! `YAMMER_STT_MODEL` overrides the model (a directory or owner/repo/subdir).
+//! With `YAMMER_CUDA_LIB_DIR` and `YAMMER_CUDNN_LIB_DIR` set it runs on the GPU.
 //!
 //! The synthetic fixtures come from `scripts/generate-wav-fixtures.sh`;
 //! `armstrong_11k_u8.wav` is NASA's public-domain Apollo 11 recording.
 
 use std::path::PathBuf;
 
-use yammer_stt::{KyutaiTranscriber, load_wav_24k};
+use yammer_stt::{CohereTranscriber, DEFAULT_MODEL, load_wav_16k};
 
-const DEFAULT_STT_REPO: &str = "kyutai/stt-1b-en_fr-candle";
+fn load_model() -> CohereTranscriber {
+    // Shows the device and any ONNX Runtime provider fallback with --nocapture.
+    let _ = tracing_subscriber::fmt()
+        .with_env_filter(tracing_subscriber::EnvFilter::new("info"))
+        .try_init();
+    let model = std::env::var("YAMMER_STT_MODEL").unwrap_or_else(|_| DEFAULT_MODEL.to_string());
+    CohereTranscriber::new(&model).expect("load Cohere model")
+}
 
 struct Case {
     file: &'static str,
@@ -43,9 +50,9 @@ const CASES: &[Case] = &[
     },
     Case {
         file: "armstrong_11k_u8.wav",
-        // "giant leap" is left out: on this noisy 11 kHz recording the model
-        // hears "triathlete" from a freshly reset state, on GPU and CPU alike.
-        keywords: &["one small step for man"],
+        // "for man" / "for mankind" are left out: with this crate's resampler the
+        // noisy 11 kHz recording comes out "per man"; resampled by ffmpeg, "for man".
+        keywords: &["one small step", "giant leap"],
     },
 ];
 
@@ -86,18 +93,17 @@ fn every_fixture_has_a_case() {
 }
 
 #[test]
-#[ignore = "needs Kyutai model weights (and ideally a GPU); run before releases and dependency bumps"]
+#[ignore = "needs the Cohere model; run before releases and dependency bumps"]
 fn fixtures_transcribe_with_expected_keywords() {
-    let repo = std::env::var("YAMMER_STT_REPO").unwrap_or_else(|_| DEFAULT_STT_REPO.to_string());
-    let mut transcriber = KyutaiTranscriber::new(&repo).expect("load Kyutai model");
+    let mut transcriber = load_model();
 
     let mut failures = Vec::new();
     for case in CASES {
-        let samples = load_wav_24k(&fixture(case.file))
+        let samples = load_wav_16k(&fixture(case.file))
             .unwrap_or_else(|e| panic!("load {}: {e:#}", case.file));
 
         let text = transcriber
-            .transcribe_buffer(&samples)
+            .transcribe(&samples)
             .unwrap_or_else(|e| panic!("transcribe {}: {e:#}", case.file));
         let normalized = normalize(&text);
 
@@ -118,7 +124,7 @@ fn fixtures_transcribe_with_expected_keywords() {
 }
 
 /// Cut the lead-in and trailing silence so the clip ends on speech, the case
-/// where the model's audio delay holds back the last words.
+/// where a model that holds words back would lose the last ones.
 fn trim_silence(samples: &[f32]) -> &[f32] {
     const THRESHOLD: f32 = 0.01;
     let start = samples.iter().position(|s| s.abs() > THRESHOLD).unwrap_or(0);
@@ -126,20 +132,19 @@ fn trim_silence(samples: &[f32]) -> &[f32] {
     &samples[start..end]
 }
 
-/// `yammer dictate` calls `transcribe_buffer` once per VAD segment on one
+/// `yammer dictate` calls `transcribe` once per VAD segment on one
 /// transcriber. Each call must return its own trailing words and nothing left
 /// over from the previous segment.
 #[test]
-#[ignore = "needs Kyutai model weights (and ideally a GPU); run before releases and dependency bumps"]
+#[ignore = "needs the Cohere model; run before releases and dependency bumps"]
 fn back_to_back_buffers_keep_their_own_words() {
-    let repo = std::env::var("YAMMER_STT_REPO").unwrap_or_else(|_| DEFAULT_STT_REPO.to_string());
-    let mut transcriber = KyutaiTranscriber::new(&repo).expect("load Kyutai model");
+    let mut transcriber = load_model();
 
-    let meeting = load_wav_24k(&fixture("meeting_22k_i16.wav")).expect("load meeting");
-    let email = load_wav_24k(&fixture("email_16k_i16.wav")).expect("load email");
+    let meeting = load_wav_16k(&fixture("meeting_22k_i16.wav")).expect("load meeting");
+    let email = load_wav_16k(&fixture("email_16k_i16.wav")).expect("load email");
 
-    let first = transcriber.transcribe_buffer(trim_silence(&meeting)).expect("transcribe meeting");
-    let second = transcriber.transcribe_buffer(trim_silence(&email)).expect("transcribe email");
+    let first = transcriber.transcribe(trim_silence(&meeting)).expect("transcribe meeting");
+    let second = transcriber.transcribe(trim_silence(&email)).expect("transcribe email");
     println!("meeting: {first:?}\nemail:   {second:?}");
 
     let first = normalize(&first);

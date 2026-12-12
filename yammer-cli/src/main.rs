@@ -10,14 +10,14 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 use tracing_subscriber::{fmt, prelude::*, EnvFilter};
-use yammer_audio::{AudioCapture, resample_to_kyutai, resample_to_whisper, write_wav, Vad, VadEvent, VadProcessor, WHISPER_SAMPLE_RATE};
+use yammer_audio::{AudioCapture, resample_to_whisper, write_wav, Vad, VadEvent, VadProcessor, WHISPER_SAMPLE_RATE};
 use yammer_core::{
     format_bytes, get_default_models, get_model_registry, Config, DownloadManager, ModelStatus,
     ModelType, VerifiedHashes,
 };
 use yammer_llm::Corrector;
 use yammer_output::{TextOutput, OutputMethod};
-use yammer_stt::{KyutaiTranscriber, load_wav_24k};
+use yammer_stt::{CohereTranscriber, SAMPLE_RATE as STT_SAMPLE_RATE, load_wav_16k};
 
 /// Action to perform for config command
 enum ConfigAction {
@@ -119,16 +119,16 @@ enum Commands {
         device: Option<String>,
     },
 
-    /// Transcribe a WAV file using Kyutai STT
+    /// Transcribe a WAV file
     Transcribe {
-        /// Path to WAV file (any sample rate; will be resampled to 24 kHz)
+        /// Path to WAV file (any sample rate; will be resampled to 16 kHz)
         file: PathBuf,
 
-        /// HuggingFace repo for the STT model (default: from config)
+        /// STT model directory or owner/repo/subdir on Hugging Face (default: from config)
         #[arg(long)]
         model: Option<String>,
 
-        /// Show timestamps (currently ignored for Kyutai STT)
+        /// Show timestamps (currently ignored)
         #[arg(long, short)]
         timestamps: bool,
     },
@@ -721,14 +721,18 @@ async fn transcribe_file(file: PathBuf, model_repo: Option<String>, _timestamps:
     let config = yammer_core::Config::load();
     let repo = model_repo.unwrap_or_else(|| config.stt_model_repo());
 
-    println!("Loading Kyutai STT model ({})...", repo);
-    let mut transcriber = KyutaiTranscriber::new(&repo)?;
+    println!("Loading STT model ({})...", repo);
+    let mut transcriber = CohereTranscriber::new(&repo)?;
 
     println!("Loading audio from {:?}...", file);
-    let samples = load_wav_24k(&file)?;
+    let samples = load_wav_16k(&file)?;
 
-    println!("Transcribing {} samples ({:.1}s)...\n", samples.len(), samples.len() as f32 / 24000.0);
-    let text = transcriber.transcribe_buffer(&samples)?;
+    println!(
+        "Transcribing {} samples ({:.1}s)...\n",
+        samples.len(),
+        samples.len() as f32 / STT_SAMPLE_RATE as f32
+    );
+    let text = transcriber.transcribe(&samples)?;
 
     println!("{}", text);
     Ok(())
@@ -813,8 +817,8 @@ async fn dictate(
     let config = yammer_core::Config::load();
     let repo = model_repo.unwrap_or_else(|| config.stt_model_repo());
 
-    eprintln!("Loading Kyutai STT model ({})...", repo);
-    let transcriber = Arc::new(std::sync::Mutex::new(KyutaiTranscriber::new(&repo)?));
+    eprintln!("Loading STT model ({})...", repo);
+    let transcriber = Arc::new(std::sync::Mutex::new(CohereTranscriber::new(&repo)?));
 
     // Set up audio capture
     let capture = if let Some(ref device_name) = device {
@@ -907,8 +911,8 @@ async fn dictate(
                     continue;
                 }
 
-                // Resample to 24 kHz for Kyutai
-                let samples_24k = match resample_to_kyutai(&samples, native_rate) {
+                // Resample to the model's 16 kHz
+                let samples_16k = match resample_to_whisper(&samples, native_rate) {
                     Ok(resampled) => resampled,
                     Err(e) => {
                         eprintln!("\r\x1b[KResample error: {}", e);
@@ -920,7 +924,7 @@ async fn dictate(
                 // Transcribe via batch API
                 let transcriber_clone = transcriber.clone();
                 let result = tokio::task::spawn_blocking(move || {
-                    transcriber_clone.lock().unwrap().transcribe_buffer(&samples_24k)
+                    transcriber_clone.lock().unwrap().transcribe(&samples_16k)
                 }).await?;
 
                 match result {
@@ -1051,7 +1055,7 @@ async fn gpu_info(watch: bool) -> Result<()> {
 
         // Print model size reference
         println!("Model VRAM estimates:");
-        println!("  Kyutai STT 1B:        ~2000 MiB");
+        println!("  Cohere Nano int8 STT: ~1900 MiB");
         println!("  LLM TinyLlama Q4_K_M:  ~637 MiB");
         println!("  KV cache (2048 ctx):   ~500-1000 MiB");
         println!("  CUDA overhead:         ~300-500 MiB");
