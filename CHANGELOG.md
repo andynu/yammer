@@ -1,5 +1,40 @@
 # Changelog
 
+## [0.6.0] - 2026-12-11
+
+### Changed
+- **Speech recognition is now Cohere Transcribe 2.0 Nano** (int8 ONNX, through
+  parakeet-rs and ONNX Runtime), replacing Kyutai `stt-1b-en_fr`. On a set of
+  recorded dictations the word error rate drops from 9.4% to 4.4%, and output is
+  punctuated and cased.
+  While you talk, the phrase in progress is re-decoded every 500 ms, so words
+  appear about 0.2 s after they are spoken instead of 0.75 s; a word on screen
+  may still change before it settles. When you stop, the whole recording is
+  decoded once for the pasted text, in about 0.1 s on the GPU. See
+  `docs/decisions/003-live-and-final-transcription-arrangement.md`.
+- The model runs on CUDA when ONNX Runtime's CUDA provider and the CUDA 13 /
+  cuDNN 9 libraries load (`YAMMER_CUDA_LIB_DIR`, `YAMMER_CUDNN_LIB_DIR`, baked
+  in by `install.sh`), and on the CPU otherwise. The log says which, and why.
+  GPU memory use drops from about 2.7 GB to 1.9 GB.
+- The model (about 670 MB) downloads from Hugging Face on first start into
+  `~/.cache/huggingface/`. A config naming a Kyutai repo moves to the new default.
+- English only: Kyutai also understood French.
+- Models stay loaded by default instead of unloading after two hours idle; the
+  reload ran before the mic opened, so the first words of the next dictation were
+  lost. `gui.idle_unload_seconds` still enables unloading.
+- Building no longer needs the CUDA toolkit (`nvcc`). The deb now carries
+  `libonnxruntime_providers_shared.so` and `libonnxruntime_providers_cuda.so`.
+
+### Added
+- Enter in Yammer's window while dictating stops, outputs the text without the
+  trailing space, and presses Enter, so a dictated message submits in one key.
+- `install.sh` builds the deb and installs it; `BUILD_ONLY=1` stops after the
+  build.
+- IBus focus changes are logged to stderr (`YAMMER-DEBUG`).
+
+### Removed
+- Kyutai, moshi, candle and sentencepiece.
+
 ## [0.5.0] - 2026-10-14
 
 ### Added
