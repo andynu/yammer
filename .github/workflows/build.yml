@@ -12,7 +12,8 @@ env:
 
 jobs:
   build-linux:
-    runs-on: ubuntu-22.04
+    # The prebuilt ONNX Runtime that ort links statically needs glibc 2.38 and GCC 13's libstdc++.
+    runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
 
@@ -46,6 +47,11 @@ jobs:
       - name: Install frontend dependencies
         working-directory: yammer-app
         run: npm ci
+
+      # Not a dependency of yammer-app (it must stay a separate cdylib), so tauri build
+      # won't produce it, but the deb bundle copies it from target/release.
+      - name: Build IBus shim
+        run: cargo build --release -p yammer-ibus-shim
 
       - name: Build Tauri app
         working-directory: yammer-app
