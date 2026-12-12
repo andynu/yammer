@@ -1,6 +1,6 @@
 # ADR-003: Live and Final Transcription Arrangement
 
-- Status: Proposed
+- Status: Accepted 2026-12-11, shipped in 0.6.0
 - Date: 2026-12-11
 - Beads: yam-vy7 (yam-1c5, yam-6va, yam-ai5, yam-ohu, yam-dgd)
 - Follows: [ADR-002](002-asr-benchmark-parakeet-cohere.md)

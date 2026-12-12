@@ -7,17 +7,17 @@ Local speech-to-text with LLM correction for Linux. Speak naturally, get polishe
 ## Features
 
 - **Voice Activity Detection** - Automatically detects when you start/stop speaking
-- **Speech-to-Text** - Local Kyutai `stt-1b-en_fr` model, streaming words as you speak (English and French)
+- **Speech-to-Text** - Local Cohere Transcribe 2.0 Nano model (int8 ONNX), showing words as you speak and a full-accuracy pass when you stop (English)
 - **LLM Text Correction** - Fixes homophones and adds punctuation
 - **Floating Overlay** - Transparent window with real-time waveform visualization
 - **Universal Input** - Types into any application via xdotool
 - **100% Local** - No cloud services, all processing on-device
-- **GPU Accelerated** - Speech-to-text runs on CUDA through candle
+- **GPU Accelerated** - Speech-to-text runs on CUDA through ONNX Runtime, or on the CPU
 
 ## Requirements
 
 - Linux with X11 (Wayland not yet supported)
-- NVIDIA GPU and the CUDA toolkit (`nvcc` on `PATH`). The default build enables CUDA, and while the STT model falls back to CPU when no GPU is found, CPU inference is too slow for live dictation
+- Optional: an NVIDIA GPU with CUDA 13 and cuDNN 9 libraries. Point `YAMMER_CUDA_LIB_DIR` and `YAMMER_CUDNN_LIB_DIR` at them (at build or run time). Without them the STT model runs on the CPU: live preview still keeps up, and the final text takes about 0.2 to 0.6 s after you stop instead of 0.1 to 0.2 s
 - 4GB RAM minimum, 8GB recommended
 - ~3GB disk for models
 
@@ -49,7 +49,7 @@ cd yammer
 cargo build --release
 ```
 
-First build takes 10-15 minutes (compiles candle's CUDA kernels and llama.cpp).
+First build compiles llama.cpp and downloads ONNX Runtime (with its CUDA provider, about 120MB).
 
 ### 3. Download Models
 
@@ -59,7 +59,7 @@ cargo run --release --bin yammer download-models
 
 Downloads the TinyLlama 1.1B correction model (~670MB) to `~/.local/share/yammer/models/`.
 
-The Kyutai STT model (`kyutai/stt-1b-en_fr-candle`, ~2.4GB) is not part of this step. It is fetched from Hugging Face the first time Yammer loads it and cached in `~/.cache/huggingface/hub/`.
+The STT model (int8 files from `altunenes/parakeet-rs/cohere-transcribe-2.0-nano`, ~670MB) is not part of this step. It is fetched from Hugging Face the first time Yammer loads it and cached in `~/.cache/huggingface/hub/`.
 
 ### 4. Run
 
@@ -110,7 +110,7 @@ yammer correct "your transcribed text here"
 yammer/
 ├── yammer-core/     # Shared types, config, model management
 ├── yammer-audio/    # Audio capture, VAD, resampling
-├── yammer-stt/      # Kyutai streaming speech-to-text (moshi + candle)
+├── yammer-stt/      # Speech-to-text: Cohere Nano via parakeet-rs, live preview
 ├── yammer-llm/      # LLM text correction
 ├── yammer-output/   # Text output via xdotool
 ├── yammer-cli/      # CLI interface
@@ -120,9 +120,10 @@ yammer/
 ## Architecture
 
 ```
-Microphone → Audio Capture → VAD → Resampler (24kHz)
+Microphone → Audio Capture → VAD → Resampler (16kHz)
                                        ↓
-                              Kyutai STT (80ms chunks) → LLM Correction → xdotool → Active Window
+                 Cohere Nano: current phrase every 500ms (preview)
+                              whole recording at stop (final) → LLM Correction → xdotool → Active Window
                                        ↓
                                Tauri UI (waveform, status, live text)
 ```
@@ -143,13 +144,14 @@ yammer dictate --threshold 0.02
 
 | Component | Time |
 |-----------|------|
-| Kyutai STT model load (GPU, cached weights) | ~2.5s, once at startup |
-| Kyutai STT, 6.7s clip transcribed as a file (RTX A4000) | ~1.4s |
-| Kyutai STT, final words after speech ends | ~0.5s (the model's audio delay) |
+| STT model load (cached weights) | under 1s, once at startup |
+| Live preview, word spoken to word shown (RTX A4000) | ~0.2s median, ~0.5s p90 |
+| Final text after you stop (RTX A4000) | ~0.11s median, ~0.2s p95 |
+| Final text after you stop (CPU, 4 threads) | ~0.23s median, ~0.6s p95 |
 | LLM correction | 100-500ms |
 | VAD latency | ~200ms start, ~400ms end |
 
-During live dictation the STT model consumes audio in 80ms chunks as it arrives, so transcription runs alongside speech instead of after it. The GPU figures above are from one machine; the app logs a per-dictation stage timing breakdown at `info` level for measuring your own.
+The live and final figures are from the benchmark in `docs/decisions/003-live-and-final-transcription-arrangement.md`, on one machine. The app logs a per-dictation stage timing breakdown at `info` level for measuring your own.
 
 ## Troubleshooting
 
@@ -182,8 +184,8 @@ MIT - See [LICENSE](./LICENSE) and [THIRD_PARTY_NOTICES.md](./THIRD_PARTY_NOTICE
 
 ## Credits
 
-- [Kyutai STT](https://github.com/kyutai-labs/delayed-streams-modeling) and [moshi](https://github.com/kyutai-labs/moshi) - Speech recognition
-- [candle](https://github.com/huggingface/candle) - ML inference for the STT model
+- [Cohere Transcribe 2.0 Nano](https://huggingface.co/CohereLabs/cohere-transcribe-2.0-nano) - Speech recognition
+- [parakeet-rs](https://github.com/altunenes/parakeet-rs) and [ONNX Runtime](https://onnxruntime.ai/) (via [ort](https://github.com/pykeio/ort)) - ML inference for the STT model
 - [llama.cpp](https://github.com/ggerganov/llama.cpp) - LLM inference
 - [Tauri](https://tauri.app/) - Desktop app framework
 - [cpal](https://github.com/RustAudio/cpal) - Audio I/O

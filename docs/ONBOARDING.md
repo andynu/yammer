@@ -14,7 +14,7 @@ Yammer is a **Rust workspace** with 7 crates:
 |-------|---------|------------------|
 | `yammer-core` | Configuration, model registry, downloads | tokio, reqwest, serde |
 | `yammer-audio` | Microphone capture, VAD, resampling | cpal, rubato |
-| `yammer-stt` | Kyutai streaming speech-to-text | moshi, candle (CUDA) |
+| `yammer-stt` | Speech-to-text (Cohere Nano) and live preview | parakeet-rs, ONNX Runtime (CUDA or CPU) |
 | `yammer-llm` | LLM text correction | llama_cpp (CPU) |
 | `yammer-output` | Text injection via xdotool, clipboard, uinput | evdev |
 | `yammer-cli` | Command-line interface for testing | clap |
@@ -50,14 +50,14 @@ User holds the hotkey and speaks
 │  • cpal captures 50 ms chunks               │
 │  • RMS/VAD drive the waveform and detect a  │
 │    muted mic                                │
-│  • Resample to 24 kHz mono                  │
-│  • Kyutai consumes 80 ms steps and emits    │
-│    words while the user is still talking    │
+│  • Resample to 16 kHz mono                  │
+│  • Every 500 ms, re-decode the phrase in    │
+│    progress and show it (text before a      │
+│    pause is frozen)                         │
 └─────────────────────────────────────────────┘
-        │ hotkey released: drain audio, flush
-        │ ~1 s of silence for the model's 0.5 s
-        │ audio delay
-        ▼ "im going to the store"
+        │ hotkey released: drain audio, decode
+        │ the whole recording once
+        ▼ "I'm going to the store."
 ┌─────────────────────────────────────────────┐
 │  PHASE 2: Correction (yammer-llm, optional) │
 │  • TinyLlama with a few-shot prompt, on CPU │
@@ -92,7 +92,8 @@ The app logs a per-dictation stage timing line at `info` level (`Dictation timin
 | `yammer-core/src/model.rs` | Downloadable models (the LLM; the STT model comes from Hugging Face) |
 | `yammer-audio/src/capture.rs` | How audio is captured with cpal |
 | `yammer-audio/src/vad.rs` | Voice activity detection |
-| `yammer-stt/src/transcriber.rs` | Kyutai model loading, streaming steps, batch transcription |
+| `yammer-stt/src/cohere.rs` | Model download and loading, CUDA or CPU, transcription |
+| `yammer-stt/src/live.rs` | Live preview: pause detection and phrase re-decoding |
 | `yammer-llm/src/corrector.rs` | LLM text correction and its fallbacks |
 | `yammer-output/src/lib.rs` | Text output via xdotool and the clipboard |
 | `yammer-app/src-tauri/src/lib.rs` | Hotkey listener, Tauri commands, app state |
@@ -103,7 +104,7 @@ The app logs a per-dictation stage timing line at `info` level (`Dictation timin
 ## Architecture Decisions
 
 1. **Local-only processing.** Privacy by design, no cloud APIs. Model weights are downloaded once, then everything runs on-device.
-2. **Streaming STT on GPU, LLM on CPU.** Kyutai runs through candle on CUDA and streams words during speech; CPU inference is too slow for live audio. `llama_cpp` is built without CUDA and TinyLlama is small enough for the CPU. candle carries no ggml, so it does not clash with llama.cpp's.
+2. **One offline STT model for live and final text.** Cohere Nano is not a streaming model; re-decoding the phrase in progress every 500 ms gives a preview about 0.2 s behind speech, and one decode at stop gives the final text (ADR-003). It runs on CUDA through ONNX Runtime when the CUDA 13 and cuDNN 9 libraries load, and on the CPU otherwise. `llama_cpp` is built without CUDA and TinyLlama is small enough for the CPU.
 3. **Energy-based VAD.** A simple RMS threshold, no ML model. In the app it drives the waveform and timing; the STT model decides what is speech. `yammer dictate` in the CLI uses it to split speech into segments.
 4. **Modular crates.** Each stage is independently testable.
 5. **Tauri v2.** Modern desktop app with a small binary.
